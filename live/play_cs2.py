@@ -98,29 +98,48 @@ def focus_cs2_and_get_region():
     return (sx, sy, ex, ey)
 
 
-class AsyncVideoRecorder:
-    """Fast background-thread ffmpeg libx264 ultrafast recorder (220+ FPS on 8 vCPUs)."""
-
-    def __init__(self, out_path: str, width: int, height: int, fps: int):
-        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-        self.out_path = out_path
-        self.err_log_path = str(Path(out_path).with_suffix(".ffmpeg.log"))
-        self.err_file = open(self.err_log_path, "wb")
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "rawvideo",
-            "-vcodec",
-            "rawvideo",
-            "-pix_fmt",
-            "bgr24",
-            "-s",
-            f"{width}x{height}",
-            "-r",
-            str(fps),
-            "-i",
-            "-",
+def build_ffmpeg_cmd(
+    out_path: str,
+    width: int,
+    height: int,
+    fps: int,
+    audio_device: str = "",
+) -> list[str]:
+    """Build ffmpeg command for locked-FPS rawvideo (+ optional Windows dshow audio)."""
+    audio_dev = audio_device.strip()
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+    ]
+    if audio_dev:
+        cmd.extend(
+            [
+                "-f",
+                "dshow",
+                "-rtbufsize",
+                "100M",
+                "-i",
+                f"audio={audio_dev}",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+            ]
+        )
+    cmd.extend(
+        [
             "-c:v",
             "libx264",
             "-preset",
@@ -133,12 +152,47 @@ class AsyncVideoRecorder:
             "4",
             "-pix_fmt",
             "yuv420p",
+        ]
+    )
+    if audio_dev:
+        cmd.extend(
+            [
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+            ]
+        )
+    cmd.extend(
+        [
             "-movflags",
             "+faststart",
             out_path,
         ]
+    )
+    return cmd
+
+
+class AsyncVideoRecorder:
+    """Fast background-thread ffmpeg libx264 ultrafast recorder (+ optional synced dshow audio)."""
+
+    def __init__(self, out_path: str, width: int, height: int, fps: int, audio_device: str = ""):
+        Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+        self.out_path = out_path
+        self.audio_device = audio_device.strip()
+        self.err_log_path = str(Path(out_path).with_suffix(".ffmpeg.log"))
+        self.err_file = open(self.err_log_path, "wb")
+        self.cmd = build_ffmpeg_cmd(out_path, width, height, fps, audio_device=self.audio_device)
+        header = f"[AsyncVideoRecorder] audio_device={self.audio_device!r}\n[AsyncVideoRecorder] cmd={self.cmd}\n"
+        self.err_file.write(header.encode("utf-8", errors="replace"))
+        self.err_file.flush()
         self.proc = subprocess.Popen(
-            cmd,
+            self.cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=self.err_file,
@@ -147,6 +201,8 @@ class AsyncVideoRecorder:
         self.q: queue.Queue = queue.Queue(maxsize=360)
         self.written = 0
         self.dropped = 0
+        self.pipe_error: str | None = None
+        self.returncode: int | None = None
         self.thread = threading.Thread(target=self._worker, daemon=True)
         self.thread.start()
 
@@ -159,7 +215,8 @@ class AsyncVideoRecorder:
                 if self.proc.stdin is not None:
                     self.proc.stdin.write(frame.tobytes())
                     self.written += 1
-            except Exception:
+            except Exception as e:
+                self.pipe_error = f"{type(e).__name__}: {e}"
                 break
 
     def push(self, frame: np.ndarray):
@@ -176,8 +233,24 @@ class AsyncVideoRecorder:
                 self.proc.stdin.close()
             except Exception:
                 pass
-        self.proc.wait(timeout=20)
         try:
+            self.returncode = self.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            try:
+                self.returncode = self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.returncode = self.proc.wait(timeout=5)
+        try:
+            if self.returncode not in (0, None) or self.pipe_error:
+                msg = (
+                    f"\n[AsyncVideoRecorder] ERROR: ffmpeg exited with code={self.returncode} "
+                    f"pipe_error={self.pipe_error!r} audio_device={self.audio_device!r} "
+                    f"(if audio_device failed to open, verify exact Windows dshow device name).\n"
+                )
+                self.err_file.write(msg.encode("utf-8", errors="replace"))
+                self.err_file.flush()
             self.err_file.close()
         except Exception:
             pass
@@ -309,6 +382,124 @@ class CUDAGraphPoseDetector:
         return dets
 
 
+def clamp_yaw_delta(yaw_offset_deg: float, dyaw_deg: float, max_yaw_deg: float | None) -> float:
+    """Clamp requested yaw delta so yaw_offset_deg stays inside [-max_yaw_deg, +max_yaw_deg]."""
+    if max_yaw_deg is None or max_yaw_deg <= 0.0:
+        return dyaw_deg
+    target_yaw = float(np.clip(yaw_offset_deg + dyaw_deg, -max_yaw_deg, max_yaw_deg))
+    return target_yaw - yaw_offset_deg
+
+
+class TargetVelocityTracker:
+    """Tracks target world-angle angular velocity (deg/s) across consecutive detections via EMA."""
+
+    def __init__(
+        self,
+        alpha: float = 0.5,
+        max_vel_deg_s: float = 45.0,
+        match_yaw_deg: float = 6.0,
+        match_pitch_deg: float = 4.0,
+        min_dt: float = 0.015,
+        max_dt: float = 0.35,
+    ):
+        self.alpha = alpha
+        self.max_vel_deg_s = max_vel_deg_s
+        self.match_yaw_deg = match_yaw_deg
+        self.match_pitch_deg = match_pitch_deg
+        self.min_dt = min_dt
+        self.max_dt = max_dt
+        self.last_world_yaw: float | None = None
+        self.last_world_pitch: float | None = None
+        self.last_ts: float | None = None
+        self.vel_yaw_deg_s: float = 0.0
+        self.vel_pitch_deg_s: float = 0.0
+
+    def reset(self) -> None:
+        self.last_world_yaw = None
+        self.last_world_pitch = None
+        self.last_ts = None
+        self.vel_yaw_deg_s = 0.0
+        self.vel_pitch_deg_s = 0.0
+
+    def expire_if_stale(self, now_ts: float) -> None:
+        if self.last_ts is not None and (now_ts - self.last_ts) >= self.max_dt:
+            self.reset()
+
+    def update(self, world_yaw: float, world_pitch: float, ts: float) -> tuple[float, float]:
+        if self.last_ts is None or self.last_world_yaw is None or self.last_world_pitch is None:
+            self.last_world_yaw = world_yaw
+            self.last_world_pitch = world_pitch
+            self.last_ts = ts
+            self.vel_yaw_deg_s = 0.0
+            self.vel_pitch_deg_s = 0.0
+            return self.vel_yaw_deg_s, self.vel_pitch_deg_s
+
+        dt = ts - self.last_ts
+        dy = world_yaw - self.last_world_yaw
+        dp = world_pitch - self.last_world_pitch
+        same_target = abs(dy) <= self.match_yaw_deg and abs(dp) <= self.match_pitch_deg
+
+        if same_target and dt <= self.min_dt:
+            return self.vel_yaw_deg_s, self.vel_pitch_deg_s
+
+        if same_target and self.min_dt < dt < self.max_dt:
+            inst_vy = float(np.clip(dy / dt, -self.max_vel_deg_s, self.max_vel_deg_s))
+            inst_vp = float(np.clip(dp / dt, -self.max_vel_deg_s, self.max_vel_deg_s))
+            self.vel_yaw_deg_s = float(
+                np.clip(
+                    self.alpha * inst_vy + (1.0 - self.alpha) * self.vel_yaw_deg_s,
+                    -self.max_vel_deg_s,
+                    self.max_vel_deg_s,
+                )
+            )
+            self.vel_pitch_deg_s = float(
+                np.clip(
+                    self.alpha * inst_vp + (1.0 - self.alpha) * self.vel_pitch_deg_s,
+                    -self.max_vel_deg_s,
+                    self.max_vel_deg_s,
+                )
+            )
+        else:
+            self.vel_yaw_deg_s = 0.0
+            self.vel_pitch_deg_s = 0.0
+
+        self.last_world_yaw = world_yaw
+        self.last_world_pitch = world_pitch
+        self.last_ts = ts
+        return self.vel_yaw_deg_s, self.vel_pitch_deg_s
+
+
+def compute_aim_step(
+    err_yaw: float,
+    err_pitch: float,
+    nn_dyaw: float,
+    nn_dpitch: float,
+    vel_yaw_deg_s: float = 0.0,
+    moving_bots: bool = False,
+    lead_ms: float = 95.0,
+) -> tuple[bool, float, float, float]:
+    """
+    Compute (is_phase2_snap, cmd_yaw_deg, cmd_pitch_deg, lead_yaw_deg).
+    - Stationary mode: 4.5/3.5 deg Phase 2 window, exact pinhole snap, 0.98/0.02 Phase 1 blend.
+    - Moving-bots mode: 5.5/4.0 deg Phase 2 window, predictive velocity lead_yaw,
+      and higher Stage 2 AimFirePolicy GRU blend (0.20 * nn_dyaw).
+    """
+    if moving_bots:
+        lead_yaw = vel_yaw_deg_s * (lead_ms / 1000.0)
+        if abs(err_yaw) <= 5.5 and abs(err_pitch) <= 4.0:
+            snap_yaw = float(np.clip(err_yaw + lead_yaw, -12.0, 12.0))
+            return True, snap_yaw, err_pitch, lead_yaw
+        total_yaw = float(np.clip(0.98 * (err_yaw + lead_yaw) + 0.20 * nn_dyaw, -55.0, 55.0))
+        total_pitch = float(np.clip(0.98 * err_pitch + 0.02 * nn_dpitch, -20.0, 20.0))
+        return False, total_yaw, total_pitch, lead_yaw
+
+    if abs(err_yaw) <= 4.5 and abs(err_pitch) <= 3.5:
+        return True, err_yaw, err_pitch, 0.0
+    total_yaw = float(np.clip(0.98 * err_yaw + 0.02 * nn_dyaw, -55.0, 55.0))
+    total_pitch = float(np.clip(0.98 * err_pitch + 0.01 * nn_dpitch, -20.0, 20.0))
+    return False, total_yaw, total_pitch, 0.0
+
+
 def pick_best_pose_target(
     dets: list,
     img_w: int,
@@ -319,9 +510,11 @@ def pick_best_pose_target(
     pitch_offset_deg: float = 0.0,
     head_y_bias: float = 0.0,
     min_ny1: float = 0.16,
+    max_world_yaw_deg: float | None = None,
 ):
     """
-    Pick visible player closest to crosshair (excluding temporarily blacklisted world-angle targets).
+    Pick visible player closest to crosshair (excluding temporarily blacklisted world-angle targets
+    and any candidate outside [-max_world_yaw_deg, +max_world_yaw_deg] when corridor lock is active).
     Uses exact YOLO-Pose head keypoint (hx, hy) if valid; falls back to ny1 + 0.17 * bh.
     When head_y_bias == 0.0, uses the exact raw predicted head keypoint with no floor.
     """
@@ -348,6 +541,9 @@ def pick_best_pose_target(
         cand_err_pitch = math.degrees(math.atan(2.0 * cand_dy * TAN_VFOV_HALF))
         cand_world_yaw = yaw_offset_deg + cand_err_yaw
         cand_world_pitch = pitch_offset_deg + cand_err_pitch
+
+        if max_world_yaw_deg is not None and abs(cand_world_yaw) > max_world_yaw_deg:
+            continue
 
         if any(
             now < exp and abs(cand_world_yaw - byaw) < 3.5 and abs(cand_world_pitch - bpitch) < 3.0
@@ -416,17 +612,36 @@ def main() -> None:
     p.add_argument("--net-w", type=int, default=640, help="Detector input width (e.g. 640 or 800; any positive multiple of 32)")
     p.add_argument("--duration", type=float, default=30.0)
     p.add_argument("--record", default=None)
+    p.add_argument(
+        "--audio-device",
+        default="",
+        help='Optional Windows dshow audio device name (e.g. "CABLE Output (VB-Audio Virtual Cable)")',
+    )
     p.add_argument("--log", default="C:/cs2-gemini/recordings/demo.log")
     p.add_argument("--debug-dir", default="C:/cs2-gemini/recordings")
     p.add_argument("--netcon-port", type=int, default=2121)
     p.add_argument("--sector-deg", type=float, default=42.0, help="Horizontal ping-pong sweep half-angle (0 = 360 sweep)")
+    p.add_argument(
+        "--clamp-sector",
+        action="store_true",
+        help="Hard-clamp yaw inside +/-(sector_deg+8) and ignore targets outside +/-(sector_deg+10)",
+    )
     p.add_argument("--sweep-360", action="store_true", help="Enable sweeping when no bots are in current FOV")
+    p.add_argument("--moving-bots", action="store_true", help="Enable predictive velocity lead & moving-bot tracking mode")
+    p.add_argument("--lead-ms", type=float, default=95.0, help="Predictive horizontal velocity lead time in ms (--moving-bots)")
     p.add_argument("--max-taps-per-target", type=int, default=2, help="Blacklist target briefly if still alive after N taps")
     p.add_argument("--head-y-bias", type=float, default=0.0, help="Vertical head offset fraction of bbox height (0.0 = exact raw head keypoint)")
-    p.add_argument("--settle-flick-ms", type=float, default=125.0, help="Post-flick DXGI settle time in ms")
+    p.add_argument(
+        "--settle-flick-ms",
+        type=float,
+        default=None,
+        help="Post-flick DXGI settle time in ms (default: 125.0 stationary, 95.0 with --moving-bots)",
+    )
     p.add_argument("--settle-shot-ms", type=float, default=185.0, help="Post-shot recoil/kill settle time in ms")
     p.add_argument("--warmup", type=float, default=0.6)
     args = p.parse_args()
+    if args.settle_flick_ms is None:
+        args.settle_flick_ms = 95.0 if args.moving_bots else 125.0
 
     import dxcam
 
@@ -489,15 +704,24 @@ def main() -> None:
         _ = detector.detect(frame, args.conf)
     time.sleep(args.warmup)
 
-    recorder = AsyncVideoRecorder(args.record, img_w, img_h, args.fps) if args.record else None
+    recorder = (
+        AsyncVideoRecorder(args.record, img_w, img_h, args.fps, audio_device=args.audio_device)
+        if args.record
+        else None
+    )
     capture = LockedFPSCapture(cam, args.fps, recorder)
     capture.start()
     while capture.latest_frame is None:
         time.sleep(0.002)
 
+    max_yaw_clamp_deg = (args.sector_deg + 8.0) if (args.clamp_sector and args.sector_deg > 0) else None
+    max_world_yaw_deg = (args.sector_deg + 10.0) if (args.clamp_sector and args.sector_deg > 0) else None
+
     log(
         f"Starting live run {img_w}x{img_h} @ locked {args.fps} FPS video + CUDAGraph FP16 "
-        f"(Flick->Settle->1Tap, sector=+/-{args.sector_deg:.0f}deg) for {args.duration}s"
+        f"(Flick->Settle->1Tap, sector=+/-{args.sector_deg:.0f}deg, clamp_sector={args.clamp_sector}, "
+        f"moving_bots={args.moving_bots}, lead_ms={args.lead_ms:.0f}, "
+        f"audio={args.audio_device or 'off'}) for {args.duration}s"
     )
 
     history = deque([np.zeros(10, dtype=np.float32) for _ in range(seq_len)], maxlen=seq_len)
@@ -522,6 +746,14 @@ def main() -> None:
     streak_taps = 0
     last_tap_world = (0.0, 0.0)
     last_tap_t = -10.0
+    vel_tracker = TargetVelocityTracker(
+        alpha=0.5,
+        max_vel_deg_s=45.0,
+        match_yaw_deg=6.0,
+        match_pitch_deg=4.0,
+        min_dt=0.015,
+        max_dt=0.35,
+    )
 
     # Track camera offset from initial aim_botz center direction (exact to 6 decimals!)
     yaw_offset_deg = 0.0
@@ -530,10 +762,12 @@ def main() -> None:
 
     def apply_move_deg(dyaw_deg: float, dpitch_deg: float) -> tuple[float, float]:
         nonlocal yaw_offset_deg, pitch_offset_deg
+        # Hard corridor yaw clamp when --clamp-sector is active
+        dyaw_clamped = clamp_yaw_delta(yaw_offset_deg, dyaw_deg, max_yaw_clamp_deg)
         # Safety pitch clamp: never look up at wall weapon signs (-5.5 deg) or down at floor (+7.0 deg)
         target_pitch = float(np.clip(pitch_offset_deg + dpitch_deg, -5.5, 7.0))
         dpitch_clamped = target_pitch - pitch_offset_deg
-        mx = int(round(-dyaw_deg * deg_to_counts))
+        mx = int(round(-dyaw_clamped * deg_to_counts))
         my = int(round(dpitch_clamped * deg_to_counts))
         if mx != 0 or my != 0:
             move_relative(mx, my)
@@ -569,6 +803,7 @@ def main() -> None:
                 continue
             last_seq = seq
             frame = capture.latest_frame
+            frame_ts = capture.latest_ts
 
             # Wait for DXGI pipeline / AK recoil to settle before acting on a new frame
             if now < settle_until:
@@ -590,6 +825,7 @@ def main() -> None:
                 yaw_offset_deg=yaw_offset_deg,
                 pitch_offset_deg=pitch_offset_deg,
                 head_y_bias=args.head_y_bias,
+                max_world_yaw_deg=max_world_yaw_deg,
             )
 
             if tgt is not None:
@@ -612,6 +848,7 @@ def main() -> None:
             else:
                 dx = dy = bw = bh = vx = vy = has_t = 0.0
                 prev_dx = prev_dy = 0.0
+                vel_tracker.expire_if_stale(frame_ts)
                 idle_frames += 1
 
             feat = np.array([dx, dy, bw * 0.55, bh * 0.22, vx, vy, has_t, prev_dyaw, prev_dpitch, prev_fire], dtype=np.float32)
@@ -621,6 +858,9 @@ def main() -> None:
                 # Exact 16:9 pinhole angles from screen center to predicted head keypoint
                 err_yaw = -math.degrees(math.atan(2.0 * dx * TAN_HFOV_HALF))
                 err_pitch = math.degrees(math.atan(2.0 * dy * TAN_VFOV_HALF))
+                target_world_yaw = yaw_offset_deg + err_yaw
+                target_world_pitch = pitch_offset_deg + err_pitch
+                vel_yaw_deg_s, _vel_pitch_deg_s = vel_tracker.update(target_world_yaw, target_world_pitch, frame_ts)
 
                 if policy is not None:
                     x = torch.from_numpy(np.stack(history, axis=0)).unsqueeze(0).to(device)
@@ -631,13 +871,21 @@ def main() -> None:
                 else:
                     nn_dyaw = nn_dpitch = 0.0
 
-                # PHASE 2: Target is within 4.5 deg yaw / 3.5 deg pitch -> exact micro-lock + 1-frame settle + instant AK-47 1-tap!
-                if abs(err_yaw) <= 4.5 and abs(err_pitch) <= 3.5:
-                    target_world_yaw = yaw_offset_deg + err_yaw
-                    target_world_pitch = pitch_offset_deg + err_pitch
+                is_phase2, cmd_yaw, cmd_pitch, _lead_yaw = compute_aim_step(
+                    err_yaw=err_yaw,
+                    err_pitch=err_pitch,
+                    nn_dyaw=nn_dyaw,
+                    nn_dpitch=nn_dpitch,
+                    vel_yaw_deg_s=vel_yaw_deg_s,
+                    moving_bots=args.moving_bots,
+                    lead_ms=args.lead_ms,
+                )
+
+                # PHASE 2: Target is within snap-and-fire window -> exact micro-lock (+ lead if moving) + 1-frame settle + instant AK-47 1-tap!
+                if is_phase2:
                     tap_err_deg_sum += math.hypot(err_yaw, err_pitch)
 
-                    dyaw, dpitch = apply_move_deg(err_yaw, err_pitch)
+                    dyaw, dpitch = apply_move_deg(cmd_yaw, cmd_pitch)
                     if abs(dyaw) > 0.15 or abs(dpitch) > 0.15:
                         time.sleep(0.016)  # 1 full CS2 frame so camera lands dead-center on head before firing!
                     set_left_button(True)
@@ -664,11 +912,9 @@ def main() -> None:
                         streak_taps = 0
                 else:
                     # PHASE 1: Smooth 3-step pro flick (~32ms across 2 video frames) onto head, then settle
-                    total_yaw = float(np.clip(0.98 * err_yaw + 0.02 * nn_dyaw, -55.0, 55.0))
-                    total_pitch = float(np.clip(0.98 * err_pitch + 0.01 * nn_dpitch, -20.0, 20.0))
                     dyaw = dpitch = 0.0
                     for w_frac in (0.38, 0.40, 0.22):
-                        sy, sp = apply_move_deg(total_yaw * w_frac, total_pitch * w_frac)
+                        sy, sp = apply_move_deg(cmd_yaw * w_frac, cmd_pitch * w_frac)
                         dyaw += sy
                         dpitch += sp
                         time.sleep(0.011)
@@ -702,10 +948,11 @@ def main() -> None:
 
             if now - last_log >= 5.0:
                 avg_det = det_ms_acc / max(n_infer, 1)
+                vel_str = f" vyaw={vel_tracker.vel_yaw_deg_s:+.1f}d/s" if args.moving_bots else ""
                 log(
                     f"t={elapsed:.1f}s rec_fps={capture.captured/max(elapsed,1e-3):.1f} "
                     f"det_ms={avg_det:.1f} flicks={flick_count} taps={fire_taps} "
-                    f"bl={blacklist_count} yaw={yaw_offset_deg:+.1f} pitch={pitch_offset_deg:+.1f}"
+                    f"bl={blacklist_count} yaw={yaw_offset_deg:+.1f} pitch={pitch_offset_deg:+.1f}{vel_str}"
                 )
                 last_log = now
     except KeyboardInterrupt:
@@ -741,7 +988,15 @@ def main() -> None:
             )
         )
         if recorder is not None:
-            log(f"Recorder written={recorder.written}, dropped={recorder.dropped} -> {args.record}")
+            log(
+                f"Recorder written={recorder.written}, dropped={recorder.dropped}, "
+                f"rc={recorder.returncode}, audio={recorder.audio_device or 'off'} -> {args.record}"
+            )
+            if recorder.returncode not in (0, None) or recorder.pipe_error:
+                log(
+                    f"WARNING: ffmpeg recorder error (rc={recorder.returncode}, pipe_error={recorder.pipe_error!r}); "
+                    f"see {recorder.err_log_path}"
+                )
         Path(args.log).parent.mkdir(parents=True, exist_ok=True)
         Path(args.log).write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 

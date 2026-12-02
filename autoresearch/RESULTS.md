@@ -27,6 +27,16 @@ Scored objectively using `autoresearch/score_video.py` (kill-card flash detector
 | **v2 Live #1** (`aimbotz_v2_live.mp4`) | v2 30ep (`bias=0.0`) + world-angle blacklist + `4.5°` snap | 59.8 | 14.9 ms | 13 | 4 | 7.99 | 30.8% | 0.70° | Went **4/4 headshots in first 4.8s**, then ping-ponged on `idle_frames>=2` |
 | **v2 Live #2** (`aimbotz_v2_hs.mp4`, **winner**) | **v2 30ep (`bias=0.055`, `conf=0.24`, `idle_frames>=8`)** | **59.9** | **10.8 ms** | **17** | **10** | **19.99** | **58.8%** | **0.57°** | **2.5× kills, 3.1× tap efficiency**; includes 5 kills in 5.0s & 4 kills in 2.95s streaks |
 | **v2 Live #3** (`aimbotz_v2_360.mp4`) | v2 30ep center `(0,0,64)` 360° sweep | 59.9 | 17.6 ms | 23 | 7 | 13.98 | 30.4% | 0.58° | Zero blacklists, steady 360° clearing |
+| **v3 Stationary + Audio** (`aimbotz_v3_stationary_audio.mp4`, **new record**) | **v2 pose + 60k Stage 2 v2 (`h=256`) + `--clamp-sector 105°` + VB-Cable audio** | **60.0** | **12.8 ms** | **47** | **12** | **23.99** | **25.5%** | **0.91°** | **3.0× v1 kills**, 4 headshots in 2.15s + 3 in 1.65s, synced CS2 audio (`-20.2 dB / -0.2 dB`) |
+| **v3 Moving Bots + Audio** (`aimbotz_v3_moving_audio.mp4`) | **v2 pose + 60k Stage 2 v2 + `--moving-bots --lead-ms 95` + VB-Cable audio (`bot_stop 0`)** | **60.0** | **11.8 ms** | **18** | **10** | **19.98** | **55.6%** | **1.95°** | **10 kills / 18 taps on actively strafing bots**, synced CS2 audio (`-23.3 dB / -0.1 dB`) |
+
+---
+
+## Stage 2 `AimFirePolicy` v2 Scaling (`data/build_aim_v2.py`)
+- Scaled from **2,105** engaged frames (v1) to **60,000 sequences** (**51,724** engaged: `28,029` snap, `30,312` moving-target tracking, `26,654` fire + `8,276` clean negatives) across **21 matches / 4,394 clips** spanning all 7 CS2 maps via zero-tar parquet extraction (~11 MB/match).
+- Validation metrics on leak-free clip-level split (`5,973` val sequences, `hidden_dim=256`):
+  - `yaw_MAE = 0.542°` (`moving_target = 0.799°`), `pitch_MAE = 0.189°`
+  - `dir_acc = 91.04%`, `fire_F1 = 0.8971` (`precision = 91.6%`, `recall = 87.9%`)
 
 ---
 
