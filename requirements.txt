@@ -1,0 +1,17 @@
+# Core ML & dataset
+torch>=2.3.0
+torchvision>=0.18.0
+ultralytics>=8.3.0
+datasets>=2.20.0
+huggingface-hub>=0.24.0
+numpy>=1.26.0
+opencv-python>=4.9.0
+pillow>=10.3.0
+pyyaml>=6.0.1
+tqdm>=4.66.0
+requests>=2.31.0
+python-dotenv>=1.0.1
+
+# Windows live CS2 capture (install on Windows VM)
+# dxcam>=0.0.5
+# pywin32>=306
