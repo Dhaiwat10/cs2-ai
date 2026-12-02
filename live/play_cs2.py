@@ -236,6 +236,8 @@ class CUDAGraphPoseDetector:
     """
 
     def __init__(self, weights_path: str, img_w: int = 1280, img_h: int = 720, net_w: int = 640):
+        if net_w <= 0 or (net_w % 32) != 0:
+            raise ValueError(f"net_w must be a positive multiple of 32 (e.g. 640 or 800), got {net_w}")
         self.img_w = img_w
         self.img_h = img_h
         self.net_w = net_w
@@ -313,12 +315,15 @@ def pick_best_pose_target(
     img_h: int,
     blacklist: list[tuple[float, float, float]],
     now: float,
-    head_y_bias: float = 0.015,
+    yaw_offset_deg: float = 0.0,
+    pitch_offset_deg: float = 0.0,
+    head_y_bias: float = 0.0,
     min_ny1: float = 0.16,
 ):
     """
-    Pick visible player closest to crosshair (excluding temporarily blacklisted positions).
+    Pick visible player closest to crosshair (excluding temporarily blacklisted world-angle targets).
     Uses exact YOLO-Pose head keypoint (hx, hy) if valid; falls back to ny1 + 0.17 * bh.
+    When head_y_bias == 0.0, uses the exact raw predicted head keypoint with no floor.
     """
     candidates = []
     for nx1, ny1, nx2, ny2, s, kx, ky in dets:
@@ -332,9 +337,22 @@ def pick_best_pose_target(
         cx = (nx1 + nx2) * 0.5
         hx, hy = cx, ny1 + bh * 0.17
         if (nx1 - 0.02) <= kx <= (nx2 + 0.02) and (ny1 - 0.02) <= ky <= (ny1 + bh * 0.50):
-            hx, hy = kx, ky + max(bh * head_y_bias, 0.009)
+            if head_y_bias > 0.0:
+                hx, hy = kx, ky + max(bh * head_y_bias, 0.0035)
+            else:
+                hx, hy = kx, ky + bh * head_y_bias
 
-        if any(now < exp and abs(hx - bx) < 0.05 and abs(hy - by) < 0.065 for bx, by, exp in blacklist):
+        cand_dx = hx - 0.5
+        cand_dy = hy - 0.5
+        cand_err_yaw = -math.degrees(math.atan(2.0 * cand_dx * TAN_HFOV_HALF))
+        cand_err_pitch = math.degrees(math.atan(2.0 * cand_dy * TAN_VFOV_HALF))
+        cand_world_yaw = yaw_offset_deg + cand_err_yaw
+        cand_world_pitch = pitch_offset_deg + cand_err_pitch
+
+        if any(
+            now < exp and abs(cand_world_yaw - byaw) < 3.5 and abs(cand_world_pitch - bpitch) < 3.0
+            for byaw, bpitch, exp in blacklist
+        ):
             continue
 
         raw_box = (nx1 * img_w, ny1 * img_h, nx2 * img_w, ny2 * img_h)
@@ -345,6 +363,48 @@ def pick_best_pose_target(
     return min(candidates, key=lambda b: (b[0] - 0.5) ** 2 + (b[1] - 0.5) ** 2)
 
 
+def format_run_scorecard(
+    duration_s: float,
+    rec_frames: int,
+    steps: int,
+    avg_det_ms: float,
+    flicks: int,
+    taps: int,
+    blacklists: int,
+    avg_err_before_tap_deg: float,
+    unique_targets: int,
+) -> str:
+    """Format a machine-parseable end-of-run kill/shot & aim precision scorecard line."""
+    rec_fps = rec_frames / max(duration_s, 1e-3)
+    taps_per_target = taps / max(unique_targets, 1) if taps > 0 else 0.0
+    taps_per_min = taps * 60.0 / max(duration_s, 1e-3)
+    return (
+        f"SCORECARD: rec_fps={rec_fps:.2f} avg_det_ms={avg_det_ms:.2f} "
+        f"steps={steps} flicks={flicks} taps={taps} blacklists={blacklists} "
+        f"avg_err_before_tap_deg={avg_err_before_tap_deg:.3f} "
+        f"unique_targets={unique_targets} taps_per_target={taps_per_target:.2f} "
+        f"taps_per_min={taps_per_min:.1f}"
+    )
+
+
+def parse_scorecard(log_path: str | Path) -> dict[str, float]:
+    """Parse the final SCORECARD line from a demo.log file into a metrics dict."""
+    text = Path(log_path).read_text(encoding="utf-8", errors="ignore")
+    for line in reversed(text.splitlines()):
+        if "SCORECARD:" in line:
+            payload = line.split("SCORECARD:", 1)[1].strip()
+            metrics: dict[str, float] = {}
+            for tok in payload.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    try:
+                        metrics[k] = float(v)
+                    except ValueError:
+                        pass
+            return metrics
+    return {}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="True 60 FPS live closed-loop CS2 neural player")
     p.add_argument("--detector", required=True, help="Path to YOLO11s-pose best.pt")
@@ -353,7 +413,7 @@ def main() -> None:
     p.add_argument("--m-yaw", type=float, default=0.022)
     p.add_argument("--conf", type=float, default=0.32)
     p.add_argument("--fps", type=int, default=60)
-    p.add_argument("--net-w", type=int, default=640)
+    p.add_argument("--net-w", type=int, default=640, help="Detector input width (e.g. 640 or 800; any positive multiple of 32)")
     p.add_argument("--duration", type=float, default=30.0)
     p.add_argument("--record", default=None)
     p.add_argument("--log", default="C:/cs2-gemini/recordings/demo.log")
@@ -362,7 +422,9 @@ def main() -> None:
     p.add_argument("--sector-deg", type=float, default=42.0, help="Horizontal ping-pong sweep half-angle (0 = 360 sweep)")
     p.add_argument("--sweep-360", action="store_true", help="Enable sweeping when no bots are in current FOV")
     p.add_argument("--max-taps-per-target", type=int, default=2, help="Blacklist target briefly if still alive after N taps")
-    p.add_argument("--head-y-bias", type=float, default=0.095, help="Vertical head offset fraction of bbox height (shifts crown -> eyes/nose)")
+    p.add_argument("--head-y-bias", type=float, default=0.0, help="Vertical head offset fraction of bbox height (0.0 = exact raw head keypoint)")
+    p.add_argument("--settle-flick-ms", type=float, default=125.0, help="Post-flick DXGI settle time in ms")
+    p.add_argument("--settle-shot-ms", type=float, default=185.0, help="Post-shot recoil/kill settle time in ms")
     p.add_argument("--warmup", type=float, default=0.6)
     args = p.parse_args()
 
@@ -386,7 +448,7 @@ def main() -> None:
                 f"m_yaw {args.m_yaw}",
                 f"m_pitch {args.m_yaw}",
                 "fps_max 100",
-                "sv_infinite_ammo 2",
+                "sv_infinite_ammo 1",
                 "give weapon_ak47",
                 "slot1",
             ],
@@ -404,7 +466,11 @@ def main() -> None:
     img_h, img_w = frame.shape[:2]
 
     detector = CUDAGraphPoseDetector(args.detector, img_w=img_w, img_h=img_h, net_w=args.net_w)
-    log(f"Loaded CUDAGraphPoseDetector (FP16 fused, net_w={args.net_w}, {args.detector})")
+    log(
+        f"Loaded CUDAGraphPoseDetector (FP16 fused, net={detector.net_w}x{detector.net_h}, "
+        f"head_y_bias={args.head_y_bias:.3f}, settle={args.settle_flick_ms:.0f}/{args.settle_shot_ms:.0f}ms, "
+        f"{args.detector})"
+    )
 
     policy = None
     seq_len = 8
@@ -450,9 +516,12 @@ def main() -> None:
     debug_saved = 0
 
     blacklist: list[tuple[float, float, float]] = []
+    blacklist_count = 0
+    tap_err_deg_sum = 0.0
+    unique_targets_engaged = 0
     streak_taps = 0
-    last_tap_pos = (0.5, 0.5)
-    last_tap_t = 0.0
+    last_tap_world = (0.0, 0.0)
+    last_tap_t = -10.0
 
     # Track camera offset from initial aim_botz center direction (exact to 6 decimals!)
     yaw_offset_deg = 0.0
@@ -512,7 +581,16 @@ def main() -> None:
 
             if blacklist:
                 blacklist = [b for b in blacklist if b[2] > now]
-            tgt = pick_best_pose_target(dets, img_w, img_h, blacklist, now, args.head_y_bias)
+            tgt = pick_best_pose_target(
+                dets,
+                img_w,
+                img_h,
+                blacklist,
+                now,
+                yaw_offset_deg=yaw_offset_deg,
+                pitch_offset_deg=pitch_offset_deg,
+                head_y_bias=args.head_y_bias,
+            )
 
             if tgt is not None:
                 hx, hy, bw, bh, raw_box, conf_s = tgt
@@ -553,29 +631,39 @@ def main() -> None:
                 else:
                     nn_dyaw = nn_dpitch = 0.0
 
-                # PHASE 2: Target is within 2.8 deg -> exact 1px micro-lock + 1-frame settle + instant AK-47 1-tap!
-                if abs(err_yaw) <= 2.8 and abs(err_pitch) <= 2.8:
+                # PHASE 2: Target is within 4.5 deg yaw / 3.5 deg pitch -> exact micro-lock + 1-frame settle + instant AK-47 1-tap!
+                if abs(err_yaw) <= 4.5 and abs(err_pitch) <= 3.5:
+                    target_world_yaw = yaw_offset_deg + err_yaw
+                    target_world_pitch = pitch_offset_deg + err_pitch
+                    tap_err_deg_sum += math.hypot(err_yaw, err_pitch)
+
                     dyaw, dpitch = apply_move_deg(err_yaw, err_pitch)
                     if abs(dyaw) > 0.15 or abs(dpitch) > 0.15:
-                        time.sleep(0.016)  # 1 full CS2 frame so camera lands dead-center on eyes before firing!
+                        time.sleep(0.016)  # 1 full CS2 frame so camera lands dead-center on head before firing!
                     set_left_button(True)
                     firing = True
                     tap_until = time.perf_counter() + 0.024
-                    # Wait 195ms: bot dies & vanishes from DXGI + AK-47 viewpunch recoil fully resets to 0
-                    settle_until = time.perf_counter() + 0.195
+                    # Wait settle_shot_ms: bot dies & vanishes from DXGI + AK-47 viewpunch recoil fully resets to 0
+                    settle_until = time.perf_counter() + (args.settle_shot_ms / 1000.0)
                     fire_taps += 1
 
-                    if (now - last_tap_t) < 1.5 and abs(hx - last_tap_pos[0]) < 0.04 and abs(hy - last_tap_pos[1]) < 0.05:
+                    if (
+                        (now - last_tap_t) < 1.5
+                        and abs(target_world_yaw - last_tap_world[0]) < 3.5
+                        and abs(target_world_pitch - last_tap_world[1]) < 3.0
+                    ):
                         streak_taps += 1
                     else:
                         streak_taps = 1
-                    last_tap_pos = (hx, hy)
+                        unique_targets_engaged += 1
+                    last_tap_world = (target_world_yaw, target_world_pitch)
                     last_tap_t = now
                     if streak_taps >= args.max_taps_per_target:
-                        blacklist.append((hx, hy, now + 2.5))
+                        blacklist.append((target_world_yaw, target_world_pitch, now + 2.5))
+                        blacklist_count += 1
                         streak_taps = 0
                 else:
-                    # PHASE 1: Smooth 3-step pro flick (~32ms across 2 video frames) onto head, then settle 100ms
+                    # PHASE 1: Smooth 3-step pro flick (~32ms across 2 video frames) onto head, then settle
                     total_yaw = float(np.clip(0.98 * err_yaw + 0.02 * nn_dyaw, -55.0, 55.0))
                     total_pitch = float(np.clip(0.98 * err_pitch + 0.01 * nn_dpitch, -20.0, 20.0))
                     dyaw = dpitch = 0.0
@@ -585,11 +673,11 @@ def main() -> None:
                         dpitch += sp
                         time.sleep(0.011)
                     flick_count += 1
-                    # Wait 135ms (>121ms worst-case DXGI pipeline lag) so next frame is 100% fresh (zero double-flick!)
-                    settle_until = time.perf_counter() + 0.135
+                    # Wait settle_flick_ms (>DXGI pipeline lag) so next frame is 100% fresh (zero double-flick!)
+                    settle_until = time.perf_counter() + (args.settle_flick_ms / 1000.0)
             else:
                 dyaw = dpitch = 0.0
-                if args.sweep_360 and idle_frames >= 2:
+                if args.sweep_360 and idle_frames >= 8:
                     # Smoothly re-level pitch to 0 and pan crisply across the open bot sector
                     level_dp = float(np.clip(-pitch_offset_deg * 0.30, -2.0, 2.0))
                     if args.sector_deg > 0:
@@ -617,7 +705,7 @@ def main() -> None:
                 log(
                     f"t={elapsed:.1f}s rec_fps={capture.captured/max(elapsed,1e-3):.1f} "
                     f"det_ms={avg_det:.1f} flicks={flick_count} taps={fire_taps} "
-                    f"yaw={yaw_offset_deg:+.1f} pitch={pitch_offset_deg:+.1f}"
+                    f"bl={blacklist_count} yaw={yaw_offset_deg:+.1f} pitch={pitch_offset_deg:+.1f}"
                 )
                 last_log = now
     except KeyboardInterrupt:
@@ -630,10 +718,27 @@ def main() -> None:
         if recorder is not None:
             recorder.close()
         dt = max(1e-3, time.perf_counter() - t0)
+        rec_fps = capture.captured / dt
+        avg_det_ms = det_ms_acc / max(n_infer, 1)
+        avg_err_before_tap_deg = tap_err_deg_sum / fire_taps if fire_taps > 0 else 0.0
         log(
-            f"DONE: rec={capture.captured} ({capture.captured/dt:.1f} FPS), "
-            f"steps={n_infer}, avg_det_ms={det_ms_acc/max(n_infer,1):.1f}, "
-            f"flicks={flick_count}, taps={fire_taps}, debug_saved={debug_saved}"
+            f"DONE: rec={capture.captured} (rec_fps={rec_fps:.1f}), "
+            f"steps={n_infer}, avg_det_ms={avg_det_ms:.1f}, "
+            f"flicks={flick_count}, taps={fire_taps}, blacklists={blacklist_count}, "
+            f"avg_err_before_tap_deg={avg_err_before_tap_deg:.2f}, debug_saved={debug_saved}"
+        )
+        log(
+            format_run_scorecard(
+                duration_s=dt,
+                rec_frames=capture.captured,
+                steps=n_infer,
+                avg_det_ms=avg_det_ms,
+                flicks=flick_count,
+                taps=fire_taps,
+                blacklists=blacklist_count,
+                avg_err_before_tap_deg=avg_err_before_tap_deg,
+                unique_targets=unique_targets_engaged,
+            )
         )
         if recorder is not None:
             log(f"Recorder written={recorder.written}, dropped={recorder.dropped} -> {args.record}")

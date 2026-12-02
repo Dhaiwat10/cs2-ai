@@ -140,18 +140,23 @@ def extract_player_pose_and_cutout(frame: np.ndarray, mask_frame: np.ndarray | N
                     if mph >= 32 and mpw >= 14:
                         tight_x1, tight_y1 = x1 + mx1, y1 + my1
                         tight_x2, tight_y2 = x1 + mx2, y1 + my2
-                        # Top 16% of foreground player silhouette = exact head pixels!
-                        head_cut = my1 + max(4, int(mph * 0.16))
+                        # Top 18% of foreground player silhouette = exact head pixels!
+                        head_cut = my1 + max(5, int(mph * 0.18))
                         head_sel = ys <= head_cut
                         if np.count_nonzero(head_sel) >= 6:
                             hx_px = x1 + float(np.median(xs[head_sel]))
-                            hy_px = y1 + my1 + mph * 0.10
+                            # True CS2 skull/eyes center (~13.5% down from helmet crown on full body;
+                            # or 60th percentile of head silhouette when lower body is occluded behind cover)
+                            if (mpw / mph) > 0.65:
+                                hy_px = y1 + float(np.percentile(ys[head_sel], 62))
+                            else:
+                                hy_px = y1 + my1 + mph * 0.135
                         else:
                             hx_px = (tight_x1 + tight_x2) * 0.5
-                            hy_px = tight_y1 + mph * 0.12
+                            hy_px = tight_y1 + mph * 0.14
 
-                        # Save clean full-body cutouts (aspect ratio < 0.85, height >= 75px) for aim_botz copy-paste
-                        if mph >= 75 and (mpw / mph) < 0.90:
+                        # Save clean full-body cutouts (aspect ratio < 0.90, height >= 60px) for aim_botz copy-paste
+                        if mph >= 60 and (mpw / mph) < 0.90:
                             crop_bgr = frame[tight_y1:tight_y2, tight_x1:tight_x2].copy()
                             crop_mask = (pm[my1:my2, mx1:mx2].astype(np.uint8) * 255)
                             rel_hx = (hx_px - tight_x1) / max(1.0, float(mpw))
@@ -160,7 +165,7 @@ def extract_player_pose_and_cutout(frame: np.ndarray, mask_frame: np.ndarray | N
 
         tbw = (tight_x2 - tight_x1) / img_w
         tbh = (tight_y2 - tight_y1) / img_h
-        if tbh < 0.045 or tbw < 0.015:
+        if tbh < 0.032 or tbw < 0.011:
             continue
         tcx = (tight_x1 + tight_x2) * 0.5 / img_w
         tcy = (tight_y1 + tight_y2) * 0.5 / img_h
@@ -180,10 +185,10 @@ def write_yolo_pose_label(path: Path, labels: list[tuple[float, float, float, fl
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Build YOLO-Pose head-keypoint dataset + aim_botz mask copy-paste aug")
-    p.add_argument("--out", default="datasets/cs2_pose")
-    p.add_argument("--max-shards", type=int, default=6)
-    p.add_argument("--max-real-frames", type=int, default=6500)
-    p.add_argument("--num-synth-aimbotz", type=int, default=2500, help="Synthetic aim_botz copy-paste images")
+    p.add_argument("--out", default="datasets/cs2_pose_v2")
+    p.add_argument("--max-shards", type=int, default=12)
+    p.add_argument("--max-real-frames", type=int, default=10000)
+    p.add_argument("--num-synth-aimbotz", type=int, default=4000, help="Synthetic aim_botz copy-paste images")
     p.add_argument("--frame-stride", type=int, default=3)
     p.add_argument("--val-ratio", type=float, default=0.1)
     p.add_argument("--seed", type=int, default=42)
@@ -204,19 +209,29 @@ def main() -> None:
     preferred_maps = ["de_dust2", "de_mirage", "de_inferno", "de_ancient", "de_anubis", "de_nuke", "de_overpass"]
     selected = []
     seen = set()
-    for m in preferred_maps:
-        sub = shards_df[shards_df["map"] == m]
-        if len(sub) > 0:
-            row = sub.iloc[0]
-            selected.append(row)
-            seen.add(row["file"])
-            if len(selected) >= args.max_shards:
-                break
+    # Round-robin across all 7 maps so multi-shard builds stay maximally diverse
+    per_map = {m: shards_df[shards_df["map"] == m].reset_index(drop=True) for m in preferred_maps}
+    round_i = 0
+    while len(selected) < args.max_shards:
+        added_any = False
+        for m in preferred_maps:
+            sub = per_map[m]
+            if round_i < len(sub):
+                row = sub.iloc[round_i]
+                if row["file"] not in seen:
+                    selected.append(row)
+                    seen.add(row["file"])
+                    added_any = True
+                    if len(selected) >= args.max_shards:
+                        break
+        if not added_any:
+            break
+        round_i += 1
     print(f"Selected {len(selected)} masked shards: {[r['map'] for r in selected]}")
 
     saved_real = 0
     cutout_bank = []
-    max_cutouts = 1500
+    max_cutouts = 3000
     pbar = tqdm(total=args.max_real_frames, desc="Exporting real pose frames")
 
     for row in selected:
@@ -328,40 +343,47 @@ def main() -> None:
             for _ in range(n_bots):
                 crop_bgr, crop_mask, rel_hx, rel_hy = cutout_bank[int(rng.integers(0, len(cutout_bank)))]
                 ch, cw = crop_bgr.shape[:2]
-                # Target height in [60, 260] px (realistic aim_botz close-to-mid range)
-                tgt_h = int(rng.integers(60, 265))
+                # Multi-scale target height: 55% in critical mid/far aim_botz range [34..95px], 45% close [95..245px]
+                if rng.random() < 0.55:
+                    tgt_h = int(rng.integers(34, 96))
+                else:
+                    tgt_h = int(rng.integers(96, 245))
                 scale = tgt_h / max(1.0, float(ch))
-                tgt_w = max(16, int(round(cw * scale)))
+                tgt_w = max(12, int(round(cw * scale)))
                 if tgt_w >= w - 40 or tgt_h >= h - 40:
                     continue
 
-                rs_bgr = cv2.resize(crop_bgr, (tgt_w, tgt_h), interpolation=cv2.INTER_LINEAR)
+                rs_bgr = cv2.resize(crop_bgr, (tgt_w, tgt_h), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
                 rs_msk = cv2.resize(crop_mask, (tgt_w, tgt_h), interpolation=cv2.INTER_NEAREST)
                 if rng.random() < 0.5:
                     rs_bgr = cv2.flip(rs_bgr, 1)
                     rs_msk = cv2.flip(rs_msk, 1)
                     rel_hx = 1.0 - rel_hx
 
-                # Place standing near horizon band
-                x0 = int(rng.integers(40, w - tgt_w - 40))
-                y0 = int(rng.integers(int(h * 0.25), max(int(h * 0.26), h - tgt_h - 40)))
-                # Avoid heavy overlap with already-placed bots
+                # Place standing near horizon band (realistic aim_botz head-height band)
+                x0 = int(rng.integers(35, w - tgt_w - 35))
+                y0 = int(rng.integers(int(h * 0.30), max(int(h * 0.31), min(int(h * 0.62), h - tgt_h - 35))))
                 if any(abs((x0 + tgt_w / 2) - ox) < (tgt_w + ow) * 0.42 for ox, ow in occupied):
                     continue
                 occupied.append((x0 + tgt_w / 2, tgt_w))
 
-                # Subtle brightness jitter to match aim_botz lighting
-                alpha = float(rng.uniform(0.85, 1.18))
+                # Subtle brightness/contrast jitter (includes darker CT skins on bright grey concrete)
+                alpha = float(rng.uniform(0.75, 1.22))
                 rs_bgr = np.clip(rs_bgr.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
 
-                roi = canvas[y0 : y0 + tgt_h, x0 : x0 + tgt_w]
-                fg = rs_msk > 127
-                roi[fg] = rs_bgr[fg]
+                # 35% chance to simulate aim_botz low concrete waist ledge occluding bottom 15-30% of legs
+                vis_h = tgt_h
+                if rng.random() < 0.35 and tgt_h >= 48:
+                    vis_h = int(round(tgt_h * float(rng.uniform(0.70, 0.85))))
+
+                roi = canvas[y0 : y0 + vis_h, x0 : x0 + tgt_w]
+                fg = rs_msk[:vis_h, :] > 127
+                roi[fg] = rs_bgr[:vis_h, :][fg]
 
                 cx = (x0 + tgt_w * 0.5) / w
-                cy = (y0 + tgt_h * 0.5) / h
+                cy = (y0 + vis_h * 0.5) / h
                 bw = tgt_w / w
-                bh = tgt_h / h
+                bh = vis_h / h
                 hx = (x0 + rel_hx * tgt_w) / w
                 hy = (y0 + rel_hy * tgt_h) / h
                 labels.append((cx, cy, bw, bh, hx, hy))
