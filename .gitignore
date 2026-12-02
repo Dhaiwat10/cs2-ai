@@ -9,6 +9,8 @@ recordings/
 *.pt
 *.onnx
 *.mp4
+*.mp3
+*.wav
 *.npz
 *.jpg
 *.png
